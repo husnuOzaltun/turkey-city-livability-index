@@ -1,0 +1,169 @@
+"""
+District Recommender
+
+Interactive recommendation engine that suggests districts
+based on user preferences, budget, and lifestyle profile.
+"""
+
+import pandas as pd
+from typing import Optional, List, Dict
+from .scorer import LivabilityScorer, PROFILES, SCORE_COLUMNS
+
+
+class DistrictRecommender:
+    """
+    Recommend districts based on user preferences.
+
+    Usage:
+        rec = DistrictRecommender('data/district_livability.csv')
+        results = rec.find_best(
+            profile='family',
+            city='İstanbul',
+            budget=20000,
+            priorities=['safety', 'education'],
+        )
+    """
+
+    def __init__(self, data_path: str):
+        self.df = pd.read_csv(data_path)
+        self.cities = sorted(self.df['city'].unique())
+
+    def find_best(
+        self,
+        profile: Optional[str] = None,
+        city: Optional[str] = None,
+        budget: Optional[int] = None,
+        min_safety: Optional[float] = None,
+        priorities: Optional[List[str]] = None,
+        top_n: int = 5,
+    ) -> pd.DataFrame:
+        """
+        Find best districts matching criteria.
+
+        Args:
+            profile: One of 'family', 'young_professional', 'retiree', 'student'.
+            city: Filter by city.
+            budget: Max monthly rent in TL.
+            min_safety: Minimum acceptable safety score.
+            priorities: List of priority dimensions (e.g. ['safety', 'education']).
+            top_n: Number of results.
+
+        Returns:
+            DataFrame of recommended districts.
+        """
+        # Build custom weights from priorities
+        weights = None
+        if priorities:
+            weights = {col: 0.08 for col in SCORE_COLUMNS}
+            priority_cols = [f'{p}_score' for p in priorities if f'{p}_score' in SCORE_COLUMNS]
+            if not priority_cols:
+                priority_cols = [
+                    col for col in SCORE_COLUMNS
+                    if any(p in col for p in priorities)
+                ]
+            bonus = 0.6 / max(len(priority_cols), 1)
+            for col in priority_cols:
+                weights[col] += bonus
+
+        scorer = LivabilityScorer(weights=weights, profile=profile if not weights else None)
+        return scorer.recommend(
+            self.df, city=city, budget=budget, min_safety=min_safety, top_n=top_n
+        )
+
+    def compare(self, locations: List[Dict[str, str]]) -> pd.DataFrame:
+        """
+        Compare specific districts.
+
+        Args:
+            locations: List of {'city': ..., 'district': ...} dicts.
+
+        Returns:
+            Comparison DataFrame.
+        """
+        scorer = LivabilityScorer()
+        pairs = [(loc['city'], loc['district']) for loc in locations]
+        return scorer.compare_districts(self.df, pairs)
+
+    def best_value(
+        self,
+        city: Optional[str] = None,
+        profile: Optional[str] = None,
+        top_n: int = 10,
+    ) -> pd.DataFrame:
+        """Find districts with best livability-to-rent ratio."""
+        scorer = LivabilityScorer(profile=profile)
+        df = self.df.copy()
+        if city:
+            df = df[df['city'] == city]
+        return scorer.value_score(df).head(top_n)
+
+    def similar_to(
+        self,
+        city: str,
+        district: str,
+        top_n: int = 5,
+        exclude_same_city: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Find districts similar to a given one.
+
+        Uses Euclidean distance across all score dimensions.
+        """
+        match = self.df[
+            (self.df['city'] == city) & (self.df['district'] == district)
+        ]
+        if match.empty:
+            print(f'{district}, {city} not found.')
+            return pd.DataFrame()
+
+        target = match[SCORE_COLUMNS].values[0]
+        df = self.df.copy()
+
+        if exclude_same_city:
+            df = df[df['city'] != city]
+
+        # Remove the target district itself
+        df = df[~((df['city'] == city) & (df['district'] == district))]
+
+        # Compute distances
+        distances = df[SCORE_COLUMNS].apply(
+            lambda row: ((row.values - target) ** 2).sum() ** 0.5, axis=1
+        )
+        df = df.copy()
+        df['similarity_distance'] = distances.round(2)
+
+        scorer = LivabilityScorer()
+        df['livability_score'] = df.apply(scorer.compute_score, axis=1)
+
+        return df.nsmallest(top_n, 'similarity_distance')[
+            ['city', 'district', 'livability_score', 'similarity_distance', 'avg_rent_tl']
+            + SCORE_COLUMNS
+        ]
+
+    def summary(self) -> str:
+        """Print dataset summary."""
+        lines = [
+            f'Districts: {len(self.df)}',
+            f'Cities: {len(self.cities)}',
+            f'Rent range: {self.df["avg_rent_tl"].min():,} - {self.df["avg_rent_tl"].max():,} TL',
+            f'Safety range: {self.df["safety_score"].min():.1f} - {self.df["safety_score"].max():.1f}',
+            f'Available profiles: {", ".join(PROFILES.keys())}',
+        ]
+        return '\n'.join(lines)
+
+
+if __name__ == '__main__':
+    rec = DistrictRecommender('data/district_livability.csv')
+    print(rec.summary())
+
+    print('\n=== FAMILY, ISTANBUL, BUDGET 20K ===')
+    family = rec.find_best(profile='family', city='İstanbul', budget=20000)
+    print(family[['district', 'livability_score', 'safety_score', 'education_score', 'avg_rent_tl']])
+
+    print('\n=== BEST VALUE IN ANKARA ===')
+    value = rec.best_value(city='Ankara')
+    print(value[['district', 'livability_score', 'avg_rent_tl', 'value_score']])
+
+    print('\n=== SIMILAR TO KADIKÖY ===')
+    similar = rec.similar_to('İstanbul', 'Kadıköy', exclude_same_city=True)
+    print(similar[['city', 'district', 'similarity_distance', 'livability_score', 'avg_rent_tl']])

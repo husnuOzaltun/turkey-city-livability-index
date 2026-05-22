@@ -1,0 +1,1 @@
+"""Turkey City Livability Index."""
